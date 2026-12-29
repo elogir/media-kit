@@ -11,10 +11,13 @@
 #include <epoxy/gl.h>
 #include <epoxy/egl.h>
 
-// EGLImage extension function pointers
+// EGLImage and fence sync extension function pointers
 typedef EGLImageKHR (*PFNEGLCREATEIMAGEKHRPROC)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
 typedef EGLBoolean (*PFNEGLDESTROYIMAGEKHRPROC)(EGLDisplay dpy, EGLImageKHR image);
 typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum target, GLeglImageOES image);
+typedef EGLSyncKHR (*PFNEGLCREATESYNCKHRPROC)(EGLDisplay dpy, EGLenum type, const EGLint *attrib_list);
+typedef EGLBoolean (*PFNEGLDESTROYSYNCKHRPROC)(EGLDisplay dpy, EGLSyncKHR sync);
+typedef EGLint (*PFNEGLWAITSYNCKHRPROC)(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags);
 
 // Define the extension functions
 #ifndef eglCreateImageKHR
@@ -26,6 +29,9 @@ static PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = NULL;
 #ifndef glEGLImageTargetTexture2DOES
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
 #endif
+static PFNEGLCREATESYNCKHRPROC pfn_eglCreateSyncKHR = NULL;
+static PFNEGLDESTROYSYNCKHRPROC pfn_eglDestroySyncKHR = NULL;
+static PFNEGLWAITSYNCKHRPROC pfn_eglWaitSyncKHR = NULL;
 
 static void init_egl_image_extensions() {
   static gboolean initialized = FALSE;
@@ -33,6 +39,9 @@ static void init_egl_image_extensions() {
     eglCreateImageKHR = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     eglDestroyImageKHR = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    pfn_eglCreateSyncKHR = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+    pfn_eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+    pfn_eglWaitSyncKHR = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
     initialized = TRUE;
   }
 }
@@ -100,8 +109,12 @@ static void texture_gl_dispose(GObject* object) {
         self->fbo = 0;
       }
       
-      // Restore previous context
-      eglMakeCurrent(current_display, current_draw, current_read, current_context);
+      // Restore previous context (or release ours so a destroyed context is never left current).
+      if (current_context != EGL_NO_CONTEXT) {
+        eglMakeCurrent(current_display, current_draw, current_read, current_context);
+      } else {
+        eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      }
     }
   }
   
@@ -134,12 +147,6 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
   
   gint32 required_width = (guint32)video_output_get_width(video_output);
   gint32 required_height = (guint32)video_output_get_height(video_output);
-
-  if (!video_output_ensure_gl(video_output)) {
-    // GL init not ready yet — fall through to return dummy 1x1 texture.
-    required_width = 0;
-    required_height = 0;
-  }
 
   if (required_width > 0 && required_height > 0) {
     gboolean first_frame = self->name == 0 || self->fbo == 0 || self->mpv_texture == 0;
@@ -193,6 +200,10 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
           EGL_GL_TEXTURE_2D_KHR,
           (EGLClientBuffer)(guintptr)self->mpv_texture,
           egl_image_attribs);
+      if (self->egl_image == EGL_NO_IMAGE_KHR) {
+        g_printerr("media_kit: TextureGL: eglCreateImageKHR failed! err=0x%x tex=%u %dx%d\n",
+                   eglGetError(), self->mpv_texture, required_width, required_height);
+      }
       
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
       glBindTexture(GL_TEXTURE_2D, 0);
@@ -263,12 +274,29 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
       // Unbind FBO
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-      // Unshared EGL contexts have no implicit ordering: finish rendering so
-      // Flutter never samples a partially drawn frame or flashing subtitle.
-      glFinish();
-
-      // Restore Flutter's context
-      eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+      // Unshared EGL contexts have no implicit ordering: use a GPU-side fence
+      // sync (zero CPU stall) when available so Flutter never samples a
+      // partially drawn frame or flashing subtitle, falling back to glFinish().
+      if (pfn_eglCreateSyncKHR != NULL && pfn_eglWaitSyncKHR != NULL &&
+          pfn_eglDestroySyncKHR != NULL && flutter_display == egl_display) {
+        EGLSyncKHR sync = pfn_eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, NULL);
+        glFlush();
+        eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+        if (sync != EGL_NO_SYNC_KHR) {
+          EGLint wait_res = pfn_eglWaitSyncKHR(egl_display, sync, 0);
+          pfn_eglDestroySyncKHR(egl_display, sync);
+          if (wait_res != EGL_TRUE) {
+            static gboolean warned_wait = FALSE;
+            if (!warned_wait) {
+              g_printerr("media_kit: TextureGL: eglWaitSyncKHR failed: 0x%x\n", eglGetError());
+              warned_wait = TRUE;
+            }
+          }
+        }
+      } else {
+        glFinish();
+        eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+      }
     }
   }
   

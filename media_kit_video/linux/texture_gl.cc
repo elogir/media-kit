@@ -134,7 +134,13 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
   
   gint32 required_width = (guint32)video_output_get_width(video_output);
   gint32 required_height = (guint32)video_output_get_height(video_output);
-  
+
+  if (!video_output_ensure_gl(video_output)) {
+    // GL init not ready yet — fall through to return dummy 1x1 texture.
+    required_width = 0;
+    required_height = 0;
+  }
+
   if (required_width > 0 && required_height > 0) {
     gboolean first_frame = self->name == 0 || self->fbo == 0 || self->mpv_texture == 0;
     gboolean resize = self->current_width != required_width ||
